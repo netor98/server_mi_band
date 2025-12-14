@@ -4,7 +4,7 @@ Basado en la documentación oficial de Intents
 
 INSTALACIÓN EN TERMUX:
 $ pkg install python
-$ pip install flask
+$ pip install flask requests
 $ python servidor_gadgetbridge_oficial.py
 """
 
@@ -16,12 +16,21 @@ import re
 import time
 import os
 import glob
+import requests
 from lector_sqlite import leer_datos_miband, MiBandDB
 
 app = Flask(__name__)
 
 # MAC de tu Mi Band 5
 DEVICE_MAC = "D5:F1:DD:61:D6:FC"
+
+# Configuración del backend
+BACKEND_CONFIG = {
+    "url": "http://192.168.1.100:8000",  # 🔧 CAMBIAR POR LA IP DE TU BACKEND
+    "id_viaje": None,  # Se configura dinámicamente
+    "enviar_automatico": False,  # Activar/desactivar envío automático
+    "endpoint": "/miband/frecuencia"
+}
 
 # Datos en memoria
 datos_miband = {
@@ -35,7 +44,10 @@ datos_miband = {
     "exportaciones": [],
     "hr_historial_completo": [],
     "datos_sqlite": None,
-    "ultima_lectura_sqlite": None
+    "ultima_lectura_sqlite": None,
+    "ultimo_envio_backend": None,
+    "envios_exitosos": 0,
+    "envios_fallidos": 0
 }
 
 # Configuración
@@ -127,6 +139,53 @@ def exportar_base_datos():
     """Exporta la base de datos de Gadgetbridge"""
     return enviar_intent('nodomain.freeyourgadget.gadgetbridge.command.TRIGGER_EXPORT')
 
+def enviar_hr_a_backend(frecuencia_cardiaca):
+    """Envía la frecuencia cardíaca al backend risk-advisor-backend"""
+    if not BACKEND_CONFIG["enviar_automatico"]:
+        return False
+    
+    if not BACKEND_CONFIG["id_viaje"]:
+        print("⚠️  No hay ID de viaje configurado. Usa /backend/viaje/<id>")
+        return False
+    
+    try:
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        url = f"{BACKEND_CONFIG['url']}{BACKEND_CONFIG['endpoint']}"
+        
+        payload = {
+            "id_viaje": BACKEND_CONFIG["id_viaje"],
+            "frecuencia_cardiaca": frecuencia_cardiaca
+        }
+        
+        print(f"\n📤 [{timestamp}] Enviando HR al backend...")
+        print(f"   URL: {url}")
+        print(f"   Payload: {payload}")
+        
+        response = requests.post(url, json=payload, timeout=5)
+        
+        if response.status_code == 200:
+            datos_miband["ultimo_envio_backend"] = datetime.now().isoformat()
+            datos_miband["envios_exitosos"] += 1
+            print(f"   ✅ Enviado exitosamente: {response.json()}")
+            return True
+        else:
+            datos_miband["envios_fallidos"] += 1
+            print(f"   ❌ Error {response.status_code}: {response.text}")
+            return False
+            
+    except requests.exceptions.Timeout:
+        datos_miband["envios_fallidos"] += 1
+        print(f"   ⏱️  Timeout al conectar con el backend")
+        return False
+    except requests.exceptions.ConnectionError:
+        datos_miband["envios_fallidos"] += 1
+        print(f"   🔌 No se pudo conectar con el backend en {BACKEND_CONFIG['url']}")
+        return False
+    except Exception as e:
+        datos_miband["envios_fallidos"] += 1
+        print(f"   ❌ Error inesperado: {e}")
+        return False
+
 def buscar_db_exportada():
     """Busca el archivo .db más reciente en las rutas posibles"""
     rutas_posibles = [
@@ -187,6 +246,9 @@ def leer_sqlite():
                 datos_miband['frecuencia'] = hr_valor
                 datos_miband['ultima_actualizacion'] = datos['hr_actual']['timestamp']
                 print(f"   💓 HR: {hr_valor} bpm")
+                
+                # 🚀 ENVIAR AL BACKEND
+                enviar_hr_a_backend(hr_valor)
             
             datos_miband['pasos'] = datos['pasos']
             print(f"   👣 Pasos: {datos['pasos']:,}")
@@ -358,6 +420,76 @@ def endpoint_auto_desactivar():
     CONFIG["auto_sync"] = False
     return jsonify({"status": "Auto-sync desactivado"})
 
+@app.route('/backend/viaje/<id_viaje>')
+def endpoint_backend_viaje(id_viaje):
+    """Configurar ID de viaje para enviar al backend"""
+    try:
+        BACKEND_CONFIG["id_viaje"] = int(id_viaje)
+        return jsonify({
+            "status": "ID de viaje configurado",
+            "id_viaje": BACKEND_CONFIG["id_viaje"],
+            "backend_url": BACKEND_CONFIG["url"]
+        })
+    except:
+        return jsonify({"error": "ID de viaje inválido"})
+
+@app.route('/backend/activar')
+def endpoint_backend_activar():
+    """Activar envío automático al backend"""
+    BACKEND_CONFIG["enviar_automatico"] = True
+    return jsonify({
+        "status": "Envío automático ACTIVADO",
+        "url": BACKEND_CONFIG["url"],
+        "id_viaje": BACKEND_CONFIG["id_viaje"]
+    })
+
+@app.route('/backend/desactivar')
+def endpoint_backend_desactivar():
+    """Desactivar envío automático al backend"""
+    BACKEND_CONFIG["enviar_automatico"] = False
+    return jsonify({"status": "Envío automático DESACTIVADO"})
+
+@app.route('/backend/url/<path:nueva_url>')
+def endpoint_backend_url(nueva_url):
+    """Cambiar URL del backend"""
+    # Agregar http:// si no lo tiene
+    if not nueva_url.startswith('http'):
+        nueva_url = 'http://' + nueva_url
+    
+    BACKEND_CONFIG["url"] = nueva_url
+    return jsonify({
+        "status": "URL actualizada",
+        "url": BACKEND_CONFIG["url"]
+    })
+
+@app.route('/backend/test')
+def endpoint_backend_test():
+    """Probar conexión con el backend"""
+    if not BACKEND_CONFIG["id_viaje"]:
+        return jsonify({"error": "No hay ID de viaje configurado"})
+    
+    # Enviar HR de prueba (75 bpm)
+    hr_prueba = 75
+    exito = enviar_hr_a_backend(hr_prueba)
+    
+    return jsonify({
+        "test": "enviado",
+        "hr_prueba": hr_prueba,
+        "exito": exito,
+        "url": BACKEND_CONFIG["url"],
+        "id_viaje": BACKEND_CONFIG["id_viaje"]
+    })
+
+@app.route('/backend/estadisticas')
+def endpoint_backend_estadisticas():
+    """Ver estadísticas de envíos al backend"""
+    return jsonify({
+        "envios_exitosos": datos_miband["envios_exitosos"],
+        "envios_fallidos": datos_miband["envios_fallidos"],
+        "ultimo_envio": datos_miband["ultimo_envio_backend"],
+        "configuracion": BACKEND_CONFIG
+    })
+
 @app.route('/auto/intervalo/<segundos>')
 def endpoint_auto_intervalo(segundos):
     """Cambiar intervalo de auto-sync"""
@@ -380,7 +512,15 @@ def endpoint_config():
         "usar_sqlite": CONFIG["usar_sqlite"],
         "intervalo_sqlite": CONFIG["intervalo_sqlite"],
         "ultima_lectura_sqlite": datos_miband.get("ultima_lectura_sqlite"),
-        "ultimas_mediciones_hr": datos_miband["mediciones_hr"][-10:]
+        "ultimas_mediciones_hr": datos_miband["mediciones_hr"][-10:],
+        "backend": {
+            "url": BACKEND_CONFIG["url"],
+            "id_viaje": BACKEND_CONFIG["id_viaje"],
+            "enviar_automatico": BACKEND_CONFIG["enviar_automatico"],
+            "envios_exitosos": datos_miband["envios_exitosos"],
+            "envios_fallidos": datos_miband["envios_fallidos"],
+            "ultimo_envio": datos_miband["ultimo_envio_backend"]
+        }
     })
 
 @app.route('/db/exportar')
@@ -488,6 +628,9 @@ def capturar_broadcasts():
                     if len(datos_miband["mediciones_hr"]) > 100:
                         datos_miband["mediciones_hr"].pop(0)
                     print(f"💓 [{timestamp}] HR: {hr} bpm")
+                    
+                    # 🚀 ENVIAR AL BACKEND
+                    enviar_hr_a_backend(hr)
         
         # Parsear batería
         elif 'battery' in line_lower:
@@ -511,29 +654,41 @@ def capturar_broadcasts():
 
 if __name__ == '__main__':
     print("\n" + "=" * 70)
-    print("   SERVIDOR GADGETBRIDGE - API OFICIAL + SQLite")
+    print("   SERVIDOR GADGETBRIDGE - API OFICIAL + SQLite + BACKEND")
     print("=" * 70)
     print(f"\n📱 Dispositivo: {DEVICE_MAC}")
+    print(f"🚀 Backend: {BACKEND_CONFIG['url']}")
     print("\n🎯 MÉTODOS DISPONIBLES:")
     print("  ✅ SQLite (RECOMENDADO) - Ciclo: Export → Wait → Read")
     print("  ✅ ACTIVITY_SYNC con flag 0x00000080 (HR)")
     print("  ✅ CHARACTERISTIC_READ/CHANGED (GATT BLE)")
     print("  ✅ TRIGGER_EXPORT (exportar BD)")
-    print("\n🌐 ENDPOINTS SQLite (NUEVOS):")
+    print("  ✅ POST automático al backend risk-advisor-backend")
+    print("\n🌐 ENDPOINTS BACKEND (NUEVOS):")
+    print("  GET /backend/viaje/<id>      → Configurar ID de viaje")
+    print("  GET /backend/activar         → Activar envío automático")
+    print("  GET /backend/desactivar      → Desactivar envío automático")
+    print("  GET /backend/url/<url>       → Cambiar URL del backend")
+    print("  GET /backend/test            → Probar conexión con backend")
+    print("  GET /backend/estadisticas    → Ver estadísticas de envíos")
+    print("\n🌐 ENDPOINTS SQLite:")
     print("  GET /sqlite/ciclo            → Ciclo completo manual")
     print("  GET /sqlite/leer             → Leer SQLite ahora")
     print("  GET /auto/sqlite/activar     → Auto-ciclo SQLite")
     print("  GET /auto/sqlite/desactivar  → Desactivar auto-ciclo")
     print("  GET /auto/sqlite/intervalo/<seg> → Cambiar intervalo")
-    print("\n🌐 ENDPOINTS ANTERIORES:")
+    print("\n🌐 ENDPOINTS GENERALES:")
     print("  GET /hr/sync           → Sincronizar HR (método oficial)")
     print("  GET /sync/todo         → Sincronizar todos los datos")
     print("  GET /datos             → Ver datos actuales")
-    print("  GET /config            → Ver configuración")
-    print("\n💡 FLUJO RECOMENDADO:")
+    print("  GET /config            → Ver configuración completa")
+    print("\n💡 FLUJO COMPLETO RECOMENDADO:")
     print("  1. http://<IP>:5000/conectar")
-    print("  2. http://<IP>:5000/auto/sqlite/activar")
-    print("  3. http://<IP>:5000/datos (ver datos actualizándose)")
+    print("  2. http://<IP>:5000/backend/url/192.168.1.XXX:8000")
+    print("  3. http://<IP>:5000/backend/viaje/<ID_VIAJE>")
+    print("  4. http://<IP>:5000/backend/activar")
+    print("  5. http://<IP>:5000/auto/sqlite/activar")
+    print("  6. http://<IP>:5000/datos (ver datos + envíos)")
     print("=" * 70 + "\n")
     
     # Iniciar worker de ciclo SQLite (PRINCIPAL)
